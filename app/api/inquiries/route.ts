@@ -1,27 +1,53 @@
 import { NextResponse } from "next/server";
 
-// Forwards inquiries to a HubSpot form (set HUBSPOT_PORTAL_ID and HUBSPOT_FORM_ID in Vercel env).
-// Without those, returns 503 so the client falls back to email.
-export async function POST(req: Request) {
-  const portal = process.env.HUBSPOT_PORTAL_ID;
-  const form = process.env.HUBSPOT_FORM_ID;
-  let body: Record<string, string>;
-  try { body = await req.json(); } catch { return NextResponse.json({ ok: false, error: "bad_json" }, { status: 400 }); }
-  if (body.website) return NextResponse.json({ ok: true }); // honeypot
-  const required = ["name", "email", "problem"];
-  for (const k of required) if (!body[k] || String(body[k]).length > 3000) return NextResponse.json({ ok: false, error: `missing_${k}` }, { status: 400 });
-  if (!portal || !form) return NextResponse.json({ ok: false, error: "not_configured" }, { status: 503 });
+// Creates a HubSpot contact + deal ("New inquiry" stage of the Client Acquisition pipeline).
+// Needs HUBSPOT_TOKEN (private app token with crm.objects.contacts.write + crm.objects.deals.write) in Vercel env.
+// Without it, returns 503 so the client falls back to email.
+const HS = "https://api.hubapi.com";
+const PIPELINE = "default"; // Client Acquisition pipeline
+const STAGE_NEW_INQUIRY = "4383983310";
 
-  const [firstname, ...rest] = String(body.name).trim().split(/\s+/);
-  const message = [`Problem: ${body.problem}`, `What happens today: ${body.today ?? ""}`, `Successful outcome: ${body.outcome ?? ""}`].join("\n\n");
-  const fields = [
-    { name: "firstname", value: firstname }, { name: "lastname", value: rest.join(" ") },
-    { name: "email", value: body.email }, { name: "company", value: body.company ?? "" }, { name: "message", value: message },
-  ];
-  const r = await fetch(`https://api.hsforms.com/submissions/v3/integration/submit/${portal}/${form}`, {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ fields, context: { pageUri: "https://www.automationcookhouse.com/build-with-us/", pageName: "Build With Us" } }),
+async function hs(token: string, path: string, body: unknown, method = "POST") {
+  const r = await fetch(`${HS}${path}`, { method, headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  return { ok: r.ok, status: r.status, body: j as Record<string, unknown> };
+}
+
+export async function POST(req: Request) {
+  const token = process.env.HUBSPOT_TOKEN;
+  let b: Record<string, string>;
+  try { b = await req.json(); } catch { return NextResponse.json({ ok: false, error: "bad_json" }, { status: 400 }); }
+  if (b.website) return NextResponse.json({ ok: true }); // honeypot
+  for (const k of ["name", "email", "problem"]) if (!b[k] || String(b[k]).length > 3000) return NextResponse.json({ ok: false, error: `missing_${k}` }, { status: 400 });
+  if (!token) return NextResponse.json({ ok: false, error: "not_configured" }, { status: 503 });
+
+  const [firstname, ...rest] = String(b.name).trim().split(/\s+/);
+  const email = String(b.email).trim().toLowerCase();
+  const company = (b.company ?? "").trim();
+  const summary = [`Problem: ${b.problem}`, `What happens today: ${b.today ?? ""}`, `Successful outcome: ${b.outcome ?? ""}`].join("\n\n");
+
+  // 1. Upsert contact by email
+  let contactId: string | undefined;
+  const create = await hs(token, "/crm/v3/objects/contacts", { properties: { email, firstname, lastname: rest.join(" "), company, lifecyclestage: "lead", hs_lead_status: "NEW" } });
+  if (create.ok) contactId = String(create.body.id);
+  else if (create.status === 409) {
+    const m = /Existing ID: (\d+)/.exec(String(create.body.message ?? ""));
+    if (m) { contactId = m[1]; await hs(token, `/crm/v3/objects/contacts/${contactId}`, { properties: { firstname, lastname: rest.join(" "), company } }, "PATCH"); }
+  }
+  if (!contactId) return NextResponse.json({ ok: false, error: "contact" }, { status: 502 });
+
+  // 2. Create deal in "New inquiry", associated to the contact (association type 3 = deal→contact)
+  const deal = await hs(token, "/crm/v3/objects/deals", {
+    properties: { dealname: `${company || b.name} — Cookhouse inquiry`, pipeline: PIPELINE, dealstage: STAGE_NEW_INQUIRY, description: summary.slice(0, 5000) },
+    associations: [{ to: { id: contactId }, types: [{ associationCategory: "HUBSPOT_DEFINED", associationTypeId: 3 }] }],
   });
-  if (!r.ok) return NextResponse.json({ ok: false, error: "upstream" }, { status: 502 });
+  if (!deal.ok) return NextResponse.json({ ok: false, error: "deal" }, { status: 502 });
+
+  // 3. Log the full note on the contact so nothing is truncated
+  await hs(token, "/crm/v3/objects/notes", {
+    properties: { hs_timestamp: new Date().toISOString(), hs_note_body: `Build With Us inquiry from automationcookhouse.com\n\n${summary}` },
+    associations: [{ to: { id: contactId }, types: [{ associationCategory: "HUBSPOT_DEFINED", associationTypeId: 202 }] }, { to: { id: String(deal.body.id) }, types: [{ associationCategory: "HUBSPOT_DEFINED", associationTypeId: 214 }] }],
+  });
+
   return NextResponse.json({ ok: true });
 }
