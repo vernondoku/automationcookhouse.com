@@ -15,7 +15,7 @@ export default function ContactForm() {
     setData(payload);
     setState("sending");
     try {
-      const r = await fetch("/api/inquiries", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+      const r = await fetch("/api/inquiries/", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
       if (r.ok) setState("sent");
       else if (r.status === 503) setState("fallback");
       else setState("error");
